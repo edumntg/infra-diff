@@ -1,32 +1,41 @@
 ---
 name: infra-diff
-description: Compact infrastructure state normalizer, single-call service diagnoser, and noise-free declarative dry-run diff tool for AI agents. Use instead of parsing ASCII tables from systemctl/docker/ss or raw Kubernetes/config JSON dumps.
+description: Compact infrastructure status (systemd, docker, ports, host resources), single-call service diagnosis, config querying/patching, and noise-free declarative dry-run diffs (JSON, YAML, TOML, INI/systemd, ENV).
 ---
 
 # infra-diff
 
-Normalize infrastructure state, diagnose failing services in one call, and compute noise-free declarative diffs.
+Inspect live infrastructure, diagnose failures in one call, and query/diff/patch configs without metadata noise.
 
 ## Commands
 
-1. **Compact normalized status** (no ASCII table truncation):
+1. **Compact normalized status** (`systemd`, `docker`, `ports`, `resources`):
    ```bash
-   infra-diff status --target systemd [--unhealthy-only] --json
-   infra-diff status --target docker [--unhealthy-only] --json
-   infra-diff status --target ports --json
+   infra-diff status --target systemd --unhealthy-only --json
+   infra-diff status --target docker  --unhealthy-only --json
+   infra-diff status --target ports   [--processes] --json
+   infra-diff status --target resources --json
    ```
-2. **Single-call failure diagnosis** (status/properties + recent error logs in one call):
+2. **Single-call failure diagnosis** (concurrent properties + recent logs):
    ```bash
    infra-diff diagnose --target systemd --name <unit> --lines 30 --json
    infra-diff diagnose --target docker  --name <container> --lines 30 --json
    ```
-3. **Declarative semantic dry-run diff** (strips `managedFields`, `resourceVersion`, `uid`, timestamps, comments, and key-order noise):
+3. **Query a specific key/component in JSON, YAML, TOML, INI/systemd, or ENV**:
    ```bash
-   infra-diff diff --current current.json --desired desired.json [--format auto|json|ini|env] --json
+   infra-diff query <file> --path spec.containers[0].image --json
+   ```
+4. **Noise-free declarative dry-run diff** (strips `managedFields`, `uid`, `resourceVersion`, timestamps, nulls, comments):
+   ```bash
+   infra-diff diff --current cur.yaml --desired des.yaml --json
+   ```
+5. **Atomic config patch with dry-run diff preview**:
+   ```bash
+   infra-diff patch <file> --set spec.replicas=4 --unset metadata.uid [--dry-run] --json
    ```
 
 ## Exit Codes
 
 - `0`: Success (or no drift for `diff`).
-- `1`: Operational/CLI error.
+- `1`: CLI/IO error.
 - `2`: Drift detected by `diff` (`"has_drift": true`).

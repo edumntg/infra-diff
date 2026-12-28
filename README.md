@@ -18,9 +18,19 @@ AI agents operating on servers, containers, and cloud infrastructure (`systemd`,
 
 `infra-diff` normalizes infrastructure inspection and drift detection into compact, deterministic JSON:
 
-- **Compact Normalized Status (`status`):** Supports `systemd`, `docker`, and `ports` (`ss`) with `--unhealthy-only` filtering and zero ASCII padding.
-- **Single-Call Diagnosis (`diagnose`):** Combines service/container state properties and recent logs in one call.
-- **Noise-Free Declarative Dry-Run Diff (`diff`):** Strips `managedFields`, `resourceVersion`, `uid`, `creationTimestamp`, `generation`, null defaults, and comment/key-order noise across `json`, `ini`/`systemd`, and `env` files. Exits `0` on clean state, `2` on drift.
+- **Compact Normalized Status (`status`):** Supports `systemd` (with fast D-Bus `--state=failed`), `docker`, `ports` (pure-Rust `/proc/net` parser with zero subprocess overhead), and `resources` (pure-Rust `/proc/loadavg`, `/proc/meminfo`, `statvfs` snapshot).
+- **Single-Call Diagnosis (`diagnose`):** Concurrent `systemctl show`/`docker inspect` + `journalctl --system -b`/`docker logs` in one call.
+- **Noise-Free Multi-Format Diff (`diff`):** Supports `json`, `yaml`/`yml`, `toml`, `ini`/`systemd`, and `env` files—stripping `managedFields`, `resourceVersion`, `uid`, `creationTimestamp`, `generation`, nulls, comments, and key-order noise (`0` = clean, `2` = drift).
+- **Targeted Config Query & Dry-Run Patch (`query`, `patch`):** Read nested paths (`spec.containers[0].image`) or atomically `--set` / `--unset` keys with `--dry-run` semantic diff previews.
+
+## v0.2 Speed Optimizations (v0.1 → v0.2)
+
+`v0.2` replaces external `ss` subprocesses with a native pure-Rust `/proc/net/{tcp,tcp6,udp,udp6}` socket parser, adds in-place SIMD blanking of Kubernetes `"managedFields"` arrays prior to JSON parsing, replaces full-map flattening with zero-allocation recursive tree diffing on matching subtrees, parallelizes `diagnose` threads, and enables full LTO:
+
+| Operation | `v0.1` Latency | `v0.2` Latency | Speedup |
+| --- | --- | --- | --- |
+| `infra-diff status --target ports --json` | 33.37 ms | **5.45 ms** | **6.12x faster** (+64.6% smaller JSON) |
+| `infra-diff diff` (800 KB K8s cluster JSON with `managedFields`) | 6.86 ms | **2.94 ms** | **2.33x faster** |
 
 ## Benchmarks (Before vs. After)
 
@@ -65,16 +75,20 @@ infra-diff --version
 ## Usage
 
 ```bash
-# Compact normalized status
+# Compact normalized status (systemd, docker, ports, host CPU/RAM/disk resources)
 infra-diff status --target systemd --unhealthy-only --json
-infra-diff status --target docker --unhealthy-only --json
 infra-diff status --target ports --json
+infra-diff status --target resources --json
 
 # Single-call service diagnosis
 infra-diff diagnose --target systemd --name ssh.service --lines 20 --json
 
+# Query or patch specific keys in JSON, YAML, TOML, INI/systemd, or ENV files
+infra-diff query deploy.yaml --path spec.containers[0].image
+infra-diff patch deploy.yaml --set spec.replicas=5 --dry-run --json
+
 # Noise-free declarative dry-run diff (exit 0 = clean, exit 2 = drift)
-infra-diff diff --current current.json --desired desired.json --json
+infra-diff diff --current current.yaml --desired desired.yaml --json
 ```
 
 ## Testing & Verification
