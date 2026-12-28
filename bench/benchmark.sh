@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BIN="${1:-./target/release/infra-diff}"
+BIN="${1:-${CARGO_TARGET_DIR:-./target}/release/infra-diff}"
 if [ ! -x "$BIN" ]; then
   cargo build --release --quiet
 fi
@@ -59,23 +59,17 @@ with open(os.path.join(d, "desired.json"), "w") as f:
 PY
 
 measure() {
-  local label="$1"
-  shift
-  local start end elapsed_ms bytes tokens
-  start=$(date +%s%3N)
-  local out
-  out=$("$@" 2>&1 || true)
-  end=$(date +%s%3N)
-  elapsed_ms=$((end - start))
-  bytes=${#out}
-  tokens=$(( (bytes + 3) / 4 ))
-  printf "%-38s | %6d ms | %7d bytes | ~%6d tokens\n" "$label" "$elapsed_ms" "$bytes" "$tokens"
+  python3 "$(dirname "$0")/measure.py" "$@"
 }
 
 echo "=== infra-diff Before/After Benchmark ==="
 echo "Metric                                 | Latency   | Output Size   | Est. Tokens (~4B/tok)"
 echo "---------------------------------------|-----------|---------------|----------------------"
-measure "Before: diff -u (raw K8s JSON)"       diff -u "$TMP_DIR/current.json" "$TMP_DIR/desired.json"
-measure "After:  infra-diff diff --json"       "$BIN" diff --current "$TMP_DIR/current.json" --desired "$TMP_DIR/desired.json" --json
-measure "Before: ss -tulpn (raw table)"        ss -tulpn
+EXPECTED_EXIT=1 measure "Before: diff -u (raw K8s JSON)"       diff -u "$TMP_DIR/current.json" "$TMP_DIR/desired.json"
+EXPECTED_EXIT=2 measure "After:  infra-diff diff --json"       "$BIN" diff --current "$TMP_DIR/current.json" --desired "$TMP_DIR/desired.json" --json
+if command -v ss >/dev/null; then
+  measure "Before: ss -tuln" ss -tuln
+elif [[ "$(uname)" == Darwin ]]; then
+  measure "Before: lsof" lsof -nP -iTCP -sTCP:LISTEN -iUDP
+fi
 measure "After:  infra-diff status ports"      "$BIN" status --target ports --json

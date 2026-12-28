@@ -18,44 +18,28 @@ AI agents operating on servers, containers, and cloud infrastructure (`systemd`,
 
 `infra-diff` normalizes infrastructure inspection and drift detection into compact, deterministic JSON:
 
-- **Compact Normalized Status (`status`):** Supports `systemd` (with fast D-Bus `--state=failed`), `docker`, `ports` (pure-Rust `/proc/net` parser with zero subprocess overhead), and `resources` (pure-Rust `/proc/loadavg`, `/proc/meminfo`, `statvfs` snapshot).
+- **Compact Normalized Status (`status`):** Inspect `ports` and `resources` on Linux and macOS. Query `systemd` on Linux and `docker` where the Docker CLI is available.
 - **Single-Call Diagnosis (`diagnose`):** Concurrent `systemctl show`/`docker inspect` + `journalctl --system -b`/`docker logs` in one call.
-- **Noise-Free Multi-Format Diff (`diff`):** Supports `json`, `yaml`/`yml`, `toml`, `ini`/`systemd`, and `env` files—stripping `managedFields`, `resourceVersion`, `uid`, `creationTimestamp`, `generation`, nulls, comments, and key-order noise (`0` = clean, `2` = drift).
+- **Noise-Free Multi-Format Diff (`diff`):** Supports `json`, `yaml`/`yml`, `toml`, `ini`/`systemd`, and `env` files with Kubernetes metadata normalization (`0` = clean, `2` = drift).
 - **Targeted Config Query & Dry-Run Patch (`query`, `patch`):** Read nested paths (`spec.containers[0].image`) or atomically `--set` / `--unset` keys with `--dry-run` semantic diff previews.
 
-## v0.2 Speed Optimizations (v0.1 → v0.2)
+## Current behavior
 
-`v0.2` replaces external `ss` subprocesses with a native pure-Rust `/proc/net/{tcp,tcp6,udp,udp6}` socket parser, adds in-place SIMD blanking of Kubernetes `"managedFields"` arrays prior to JSON parsing, replaces full-map flattening with zero-allocation recursive tree diffing on matching subtrees, parallelizes `diagnose` threads, and enables full LTO:
+`diff` ignores server-generated keys only under Kubernetes `metadata` on resources with `apiVersion` and `kind`, including list items. Application fields and nulls remain significant. `query` and `patch` use the original data. Explicit metadata edits appear in the preview.
 
-| Operation | `v0.1` Latency | `v0.2` Latency | Speedup |
-| --- | --- | --- | --- |
-| `infra-diff status --target ports --json` | 33.37 ms | **5.45 ms** | **6.12x faster** (+64.6% smaller JSON) |
-| `infra-diff diff` (800 KB K8s cluster JSON with `managedFields`) | 6.86 ms | **2.94 ms** | **2.33x faster** |
+Patches reserialize the document. Review a separate output file when comments, quoting or repeated directives matter. Linux uses `/proc` and `ss`. macOS uses `lsof`, `sysctl` and `vm_stat`, estimating available RAM from free, inactive and speculative pages. Service diagnosis still requires the corresponding host tools.
 
-## Benchmarks (Before vs. After)
+**Verification** · 9 tests passed on macOS and Linux. [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/infra-diff/actions/workflows/test.yml)
 
-### 1. Real-World Linux Host Benchmark (`systemd` / `journalctl` / `ss`)
+## Measuring output
 
-Measured live using [`bench/benchmark_real.sh`](./bench/benchmark_real.sh) on a live Linux server:
+The Kubernetes fixture produced 23,636 bytes with `diff -u` and 271 bytes in the structured drift report. The synthetic manifest includes Kubernetes metadata. Live service benchmarks require a Linux host with systemd, journalctl and ss.
 
-| Task | Before (Raw CLI) | After (`infra-diff`) | Savings |
-| --- | --- | --- | --- |
-| Find failed services (`systemctl list-units --all` vs `status --unhealthy-only`) | 17 ms, ~4,606 tokens | **20 ms, ~114 tokens** | **97.5% fewer tokens (40.4x)** |
-| Diagnose service (`systemctl show` + `journalctl` vs `diagnose`) | 1,434 ms, ~2,473 tokens | **93 ms, ~623 tokens** | **74.8% fewer tokens, 15.4x faster** |
-| Listening ports (`ss -tulpn` vs `status --target ports --json`) | 40 ms, ~1,924 tokens | **44 ms, ~1,291 tokens** | **32.9% fewer tokens**, structured JSON |
-
-### 2. Kubernetes Manifest Drift Benchmark
-
-Measured using [`bench/benchmark.sh`](./bench/benchmark.sh) on a live Kubernetes Deployment JSON containing 60 `managedFields` entries vs. desired spec:
-
-| Mode | Latency | Output Size | Est. Tokens (~4B/tok) | Savings |
-| --- | --- | --- | --- | --- |
-| Before: `diff -u` (raw K8s JSON) | 8 ms | 23,667 bytes | ~5,917 tokens | baseline |
-| After: `infra-diff diff --json` | **6 ms** | **270 bytes** | **~68 tokens** | **98.9% fewer tokens (87.0x)** |
+These are sample output sizes from a macOS release build. The scripts use Python 3 to measure elapsed time and bytes, check exit codes and estimate tokens at four bytes each. Measure full tasks separately to evaluate cost or success rates. [Earlier measurements](https://github.com/edumntg/infra-diff/blob/6a9598968178e67fa3bc901e248ab645f143531b/README.md#benchmarks-before-vs-after)
 
 ## Installation
 
-Requires Rust (`rustc` / `cargo` 1.75+).
+Requires a current stable Rust toolchain.
 
 ```bash
 git clone https://github.com/edumntg/infra-diff.git
@@ -84,8 +68,9 @@ infra-diff status --target resources --json
 infra-diff diagnose --target systemd --name ssh.service --lines 20 --json
 
 # Query or patch specific keys in JSON, YAML, TOML, INI/systemd, or ENV files
-infra-diff query deploy.yaml --path spec.containers[0].image
+infra-diff query deploy.yaml --path 'spec.containers[0].image'
 infra-diff patch deploy.yaml --set spec.replicas=5 --dry-run --json
+infra-diff patch deploy.yaml --set spec.replicas=5 --output proposed.yaml --json
 
 # Noise-free declarative dry-run diff (exit 0 = clean, exit 2 = drift)
 infra-diff diff --current current.yaml --desired desired.yaml --json
