@@ -486,7 +486,15 @@ fn parse_ini(input: &str) -> Value {
                 .entry(current_sec.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Value::Object(sec_map) = entry {
-                sec_map.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                let key = k.trim();
+                let next = Value::String(v.trim().to_owned());
+                match sec_map.get_mut(key) {
+                    None => {
+                        sec_map.insert(key.to_owned(), next);
+                    }
+                    Some(Value::Array(values)) => values.push(next),
+                    Some(first) => *first = Value::Array(vec![first.take(), next]),
+                }
             }
         }
     }
@@ -496,7 +504,10 @@ fn parse_ini(input: &str) -> Value {
 fn serialize_ini(val: &Value) -> String {
     let mut out = String::new();
     if let Some(sections) = val.as_object() {
-        for (sec, items) in sections {
+        // Sectionless keys must precede the first section header.
+        let mut ordered: Vec<_> = sections.iter().collect();
+        ordered.sort_by_key(|(name, _)| name.as_str() != "default");
+        for (sec, items) in ordered {
             if sec != "default" {
                 out.push('[');
                 out.push_str(sec);
@@ -504,14 +515,19 @@ fn serialize_ini(val: &Value) -> String {
             }
             if let Some(kv) = items.as_object() {
                 for (k, v) in kv {
-                    let v_str = match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    out.push_str(k);
-                    out.push('=');
-                    out.push_str(&v_str);
-                    out.push('\n');
+                    let values = v
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_else(|| std::slice::from_ref(v));
+                    for value in values {
+                        out.push_str(k);
+                        out.push('=');
+                        match value {
+                            Value::String(text) => out.push_str(text),
+                            other => out.push_str(&other.to_string()),
+                        }
+                        out.push('\n');
+                    }
                 }
             }
             out.push('\n');

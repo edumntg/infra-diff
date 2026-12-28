@@ -81,3 +81,20 @@ fn invalid_patch_cannot_replace_a_scalar_or_apply_partial_updates() {
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 }
+
+#[test]
+fn unrelated_patch_preserves_ordered_systemd_directives() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("api.service");
+    fs::write(
+        &path,
+        "[Service]\nEnvironment=A=1\nEnvironment=\nEnvironment=B=2\nRestart=always\n",
+    )
+    .unwrap();
+    let edits = [("Service.Restart".into(), json!("no"))];
+    let result = patch_file(&path, Auto, &edits, &[], false, None).unwrap();
+    assert_eq!(result.diff.changed.len(), 1);
+    let saved = load_config_value(&path, Auto).unwrap().1;
+    assert_eq!(saved["Service"]["Restart"], "no");
+    assert_eq!(saved["Service"]["Environment"], json!(["A=1", "", "B=2"]));
+}

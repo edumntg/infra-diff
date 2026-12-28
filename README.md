@@ -27,9 +27,9 @@ AI agents operating on servers, containers, and cloud infrastructure (`systemd`,
 
 `diff` ignores server-generated keys only under Kubernetes `metadata` on resources with `apiVersion` and `kind`, including list items. Application fields and nulls remain significant. `query` and `patch` use the original data. Explicit metadata edits appear in the preview.
 
-Patches reserialize the document. Review a separate output file when comments, quoting or repeated directives matter. Linux uses `/proc` and `ss`. macOS uses `lsof`, `sysctl` and `vm_stat`, estimating available RAM from free, inactive and speculative pages. Service diagnosis still requires the corresponding host tools.
+Repeated INI and systemd keys appear as ordered arrays and survive unrelated patches. Patches reserialize the document. Review a separate output file when comments or quoting matter. Linux uses `/proc` and `ss`. macOS uses `lsof`, `sysctl` and `vm_stat`, estimating available RAM from free, inactive and speculative pages. Service diagnosis still requires the corresponding host tools.
 
-**Verification** · 9 tests passed on macOS and Linux. [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/infra-diff/actions/workflows/test.yml)
+**Verification** · 10 tests passed on macOS and Linux. [Regression cases](tests/reliability.rs) · [CI runs](https://github.com/edumntg/infra-diff/actions/workflows/test.yml)
 
 ## Measuring output
 
