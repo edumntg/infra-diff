@@ -2,7 +2,9 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::CString;
+#[cfg(not(target_os = "macos"))]
 use std::fs;
+#[cfg(not(target_os = "macos"))]
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 use std::thread;
@@ -185,8 +187,53 @@ pub fn status_docker(unhealthy_only: bool) -> Result<StatusReport> {
     })
 }
 
-/// Pure-Rust `/proc/net/{tcp,tcp6,udp,udp6}` socket parser (< 1 ms, zero external subprocess spawn!).
-/// Falls back to `ss -tulnH` only on non-Linux systems where `/proc/net/tcp` does not exist.
+#[cfg(target_os = "macos")]
+pub fn status_ports(resolve_processes: bool) -> Result<StatusReport> {
+    // Field output avoids splitting process names or IPv6 addresses on whitespace.
+    let (ok, stdout, stderr) = run_cmd(
+        "/usr/sbin/lsof",
+        &["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-FpcPn"],
+    )?;
+    if !ok && (!stderr.trim().is_empty() || !stdout.is_empty()) {
+        bail!("lsof failed: {}", stderr.trim());
+    }
+    let (mut pid, mut name, mut proto) = ("", "", String::new());
+    let mut ports = Vec::new();
+    let mut seen = HashSet::new();
+    for field in stdout.lines().filter(|s| !s.is_empty()) {
+        let value = &field[1..];
+        match field.as_bytes()[0] {
+            b'p' => pid = value,
+            b'c' => name = value,
+            b'P' => proto = value.to_ascii_lowercase(),
+            b'n' if !value.contains("->") && matches!(proto.as_str(), "tcp" | "udp") => {
+                let process = if resolve_processes {
+                    format!("{name}({pid})")
+                } else {
+                    String::new()
+                };
+                if seen.insert((proto.clone(), value, process.clone())) {
+                    ports.push(PortEntry {
+                        proto: proto.clone(),
+                        local_addr: value.into(),
+                        process,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(StatusReport {
+        target: "ports".into(),
+        total: ports.len(),
+        unhealthy: 0,
+        services: vec![],
+        ports,
+        resources: None,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn status_ports(resolve_processes: bool) -> Result<StatusReport> {
     if !resolve_processes && std::path::Path::new("/proc/net/tcp").exists() {
         let mut ports = Vec::with_capacity(64);
@@ -243,6 +290,7 @@ pub fn status_ports(resolve_processes: bool) -> Result<StatusReport> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 fn parse_proc_net(
     path: &str,
     proto: &str,
@@ -312,6 +360,7 @@ fn parse_proc_net(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn decode_ipv4_hex(hex: &str) -> Option<String> {
     if hex.len() != 8 {
         return None;
@@ -322,6 +371,7 @@ fn decode_ipv4_hex(hex: &str) -> Option<String> {
     Some(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).to_string())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn decode_ipv6_hex(hex: &str) -> Option<String> {
     if hex.len() != 32 {
         return None;
@@ -335,15 +385,45 @@ fn decode_ipv6_hex(hex: &str) -> Option<String> {
     Some(Ipv6Addr::from(octets).to_string())
 }
 
-/// Pure-Rust (< 1 ms) host CPU load, memory, and root disk snapshot.
-pub fn status_resources() -> Result<StatusReport> {
-    let load_raw = fs::read_to_string("/proc/loadavg").unwrap_or_default();
+#[cfg(target_os = "macos")]
+fn host_stats() -> Result<([f64; 3], u64, u64)> {
+    let mut load = [0.0; 3];
+    // SAFETY: the array has space for all three load averages.
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } != 3 {
+        bail!("getloadavg failed");
+    }
+    let (ok, bytes, _) = run_cmd("/usr/sbin/sysctl", &["-n", "hw.memsize"])?;
+    let (stats_ok, stats, _) = run_cmd("/usr/bin/vm_stat", &[])?;
+    if !ok || !stats_ok {
+        bail!("Cannot read macOS memory statistics");
+    }
+    let total = bytes.trim().parse::<u64>()? / 1024;
+    let page_kb = stats
+        .split_once("page size of ")
+        .and_then(|(_, s)| s.split_whitespace().next())
+        .context("Missing VM page size")?
+        .parse::<u64>()?
+        / 1024;
+    let mut available = 0;
+    for line in stats.lines() {
+        if let Some(("Pages free" | "Pages inactive" | "Pages speculative", value)) =
+            line.split_once(':')
+        {
+            available += value.trim().trim_end_matches('.').parse::<u64>()? * page_kb;
+        }
+    }
+    Ok((load, total, available.min(total)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_stats() -> Result<([f64; 3], u64, u64)> {
+    let load_raw = fs::read_to_string("/proc/loadavg")?;
     let mut lp = load_raw.split_whitespace();
     let load_1m: f64 = lp.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let load_5m: f64 = lp.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
     let load_15m: f64 = lp.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
 
-    let mem_raw = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let mem_raw = fs::read_to_string("/proc/meminfo")?;
     let mut mem_total_kb = 0u64;
     let mut mem_avail_kb = 0u64;
     for line in mem_raw.lines() {
@@ -360,6 +440,14 @@ pub fn status_resources() -> Result<StatusReport> {
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(0);
         }
+    }
+    Ok(([load_1m, load_5m, load_15m], mem_total_kb, mem_avail_kb))
+}
+
+pub fn status_resources() -> Result<StatusReport> {
+    let ([load_1m, load_5m, load_15m], mem_total_kb, mem_avail_kb) = host_stats()?;
+    if mem_total_kb == 0 {
+        bail!("Missing total physical memory");
     }
     let mem_total_mb = mem_total_kb / 1024;
     let mem_available_mb = mem_avail_kb / 1024;
