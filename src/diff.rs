@@ -94,14 +94,11 @@ pub fn detect_format(path: &Path, explicit: ConfigFormat) -> ConfigFormat {
 
 pub fn load_config_value(path: &Path, fmt: ConfigFormat) -> Result<(ConfigFormat, Value)> {
     let resolved = detect_format(path, fmt);
-    let mut raw = fs::read_to_string(path)
-        .with_context(|| format!("Failed to read '{}'", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("Failed to read '{}'", path.display()))?;
     let val = match resolved {
-        ConfigFormat::Json | ConfigFormat::Auto => {
-            blank_json_managed_fields_in_place(&mut raw);
-            serde_json::from_str(&raw)
-                .with_context(|| format!("Invalid JSON in '{}'", path.display()))?
-        }
+        ConfigFormat::Json | ConfigFormat::Auto => serde_json::from_str(&raw)
+            .with_context(|| format!("Invalid JSON in '{}'", path.display()))?,
         ConfigFormat::Yaml => serde_yaml::from_str(&raw)
             .with_context(|| format!("Invalid YAML in '{}'", path.display()))?,
         ConfigFormat::Toml => {
@@ -307,11 +304,8 @@ pub fn patch_file(
         unset_at_segments(&mut updated_val, &segs);
     }
 
-    let mut clean_orig = original_val.clone();
-    let mut clean_upd = updated_val.clone();
-    strip_noise(&mut clean_orig);
-    strip_noise(&mut clean_upd);
-    let diff = diff_values(resolved_fmt.as_str(), &clean_orig, &clean_upd);
+    // Explicit patches must describe exactly what will be written, even for metadata.
+    let diff = diff_values(resolved_fmt.as_str(), &original_val, &updated_val);
 
     let target = output_path.unwrap_or(path);
     if !dry_run && (diff.has_drift || output_path.is_some()) {
@@ -337,7 +331,7 @@ fn parse_path_segments(path: &str) -> Result<Vec<PathSeg>> {
     let mut segs = Vec::new();
     for part in path.split('.') {
         if part.is_empty() {
-            continue;
+            bail!("Empty segment in path '{}'", path);
         }
         let mut rem = part;
         while let Some(bracket_pos) = rem.find('[') {
@@ -353,6 +347,9 @@ fn parse_path_segments(path: &str) -> Result<Vec<PathSeg>> {
                 .with_context(|| format!("Invalid array index in '{}'", path))?;
             segs.push(PathSeg::Index(idx));
             rem = &after_open[close_pos + 1..];
+            if !rem.is_empty() && !rem.starts_with('[') {
+                bail!("Expected '.' or '[' after index in '{}'", path);
+            }
         }
         if !rem.is_empty() {
             segs.push(PathSeg::Key(rem.to_string()));
@@ -372,7 +369,7 @@ fn set_at_segments(cur: &mut Value, segs: &[PathSeg], val: Value) -> Result<()> 
     match first {
         PathSeg::Key(k) => {
             if !cur.is_object() {
-                *cur = Value::Object(Map::new());
+                bail!("Cannot set key {} on a non-object", k);
             }
             let map = cur.as_object_mut().unwrap();
             if rest.is_empty() {
@@ -439,83 +436,35 @@ pub fn parse_patch_literal(raw: &str) -> Value {
     }
 }
 
-/// Zero-allocation in-place blanking of `"managedFields": [ ... ]` into `"managedFields": []   `
-/// using SIMD `memmem`, avoiding a second buffer allocation and skipping 80% of K8s JSON parse work.
-fn blank_json_managed_fields_in_place(raw: &mut String) {
-    let needle = b"\"managedFields\"";
-    // SAFETY: We only overwrite valid balanced ASCII/UTF-8 `[...]` interiors with ASCII spaces `0x20`,
-    // which preserves 100% valid UTF-8 and valid JSON syntax (`[]` followed by whitespace).
-    let bytes = unsafe { raw.as_bytes_mut() };
-    let len = bytes.len();
-    let finder = memchr::memmem::Finder::new(needle);
-    let mut pos = 0usize;
-
-    while let Some(off) = finder.find(&bytes[pos..]) {
-        let hit = pos + off;
-        let mut j = hit + needle.len();
-        while j < len && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        if j < len && bytes[j] == b':' {
-            j += 1;
-            while j < len && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < len && bytes[j] == b'[' {
-                let open_bracket = j;
-                let mut depth = 1usize;
-                let mut k = j + 1;
-                let mut in_str = false;
-                while k < len && depth > 0 {
-                    let c = bytes[k];
-                    if in_str {
-                        if c == b'\\' {
-                            k += 2;
-                            continue;
-                        } else if c == b'"' {
-                            in_str = false;
-                        }
-                    } else if c == b'"' {
-                        in_str = true;
-                    } else if c == b'[' {
-                        depth += 1;
-                    } else if c == b']' {
-                        depth -= 1;
-                        if depth == 0 {
-                            // Blank everything strictly inside `[ ... ]` with spaces!
-                            bytes[open_bracket + 1..k].fill(b' ');
-                            pos = k + 1;
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                if depth == 0 {
-                    continue;
-                }
-            }
-        }
-        pos = hit + needle.len();
-    }
-}
-
+/// Normalize Kubernetes object metadata solely on the comparison copies.
+/// Never recurse into arbitrary application data such as spec, labels or annotations.
 pub fn strip_noise(val: &mut Value) {
-    match val {
-        Value::Object(map) => {
-            for k in NOISE_KEYS {
-                map.remove(*k);
-            }
-            map.retain(|_, v| !v.is_null());
-            for v in map.values_mut() {
-                strip_noise(v);
-            }
+    if let Some(items) = val.as_array_mut() {
+        items.iter_mut().for_each(strip_noise);
+        return;
+    }
+    let Some(resource) = val.as_object_mut() else {
+        return;
+    };
+    if !resource.get("apiVersion").is_some_and(Value::is_string) {
+        return;
+    }
+    let Some(kind) = resource.get("kind").and_then(Value::as_str) else {
+        return;
+    };
+    let list = kind.ends_with("List");
+    if let Some(meta) = resource.get_mut("metadata").and_then(Value::as_object_mut) {
+        for key in NOISE_KEYS {
+            meta.remove(*key);
         }
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                strip_noise(item);
-            }
+        if meta.is_empty() {
+            resource.remove("metadata");
         }
-        _ => {}
+    }
+    if list {
+        if let Some(items) = resource.get_mut("items").and_then(Value::as_array_mut) {
+            items.iter_mut().for_each(strip_noise);
+        }
     }
 }
 
@@ -537,7 +486,15 @@ fn parse_ini(input: &str) -> Value {
                 .entry(current_sec.clone())
                 .or_insert_with(|| Value::Object(Map::new()));
             if let Value::Object(sec_map) = entry {
-                sec_map.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
+                let key = k.trim();
+                let next = Value::String(v.trim().to_owned());
+                match sec_map.get_mut(key) {
+                    None => {
+                        sec_map.insert(key.to_owned(), next);
+                    }
+                    Some(Value::Array(values)) => values.push(next),
+                    Some(first) => *first = Value::Array(vec![first.take(), next]),
+                }
             }
         }
     }
@@ -547,7 +504,10 @@ fn parse_ini(input: &str) -> Value {
 fn serialize_ini(val: &Value) -> String {
     let mut out = String::new();
     if let Some(sections) = val.as_object() {
-        for (sec, items) in sections {
+        // Sectionless keys must precede the first section header.
+        let mut ordered: Vec<_> = sections.iter().collect();
+        ordered.sort_by_key(|(name, _)| name.as_str() != "default");
+        for (sec, items) in ordered {
             if sec != "default" {
                 out.push('[');
                 out.push_str(sec);
@@ -555,14 +515,19 @@ fn serialize_ini(val: &Value) -> String {
             }
             if let Some(kv) = items.as_object() {
                 for (k, v) in kv {
-                    let v_str = match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    out.push_str(k);
-                    out.push('=');
-                    out.push_str(&v_str);
-                    out.push('\n');
+                    let values = v
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_else(|| std::slice::from_ref(v));
+                    for value in values {
+                        out.push_str(k);
+                        out.push('=');
+                        match value {
+                            Value::String(text) => out.push_str(text),
+                            other => out.push_str(&other.to_string()),
+                        }
+                        out.push('\n');
+                    }
                 }
             }
             out.push('\n');
@@ -634,6 +599,13 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(content.as_bytes())?;
     tmp.flush()?;
+    if path.is_symlink() {
+        bail!("Refusing to replace a symbolic link: {}", path.display());
+    }
+    if path.try_exists()? {
+        tmp.as_file()
+            .set_permissions(fs::metadata(path)?.permissions())?;
+    }
     tmp.persist(path).map_err(|e| anyhow::anyhow!(e.error))?;
     Ok(())
 }

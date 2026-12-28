@@ -7,6 +7,8 @@ description: Compact infrastructure status (systemd, docker, ports, host resourc
 
 Inspect live infrastructure, diagnose failures in one call, and query/diff/patch configs without metadata noise.
 
+Use `patch --dry-run` before writing. Use `--output` for a separate review copy because serialization can change formatting.
+
 ## Commands
 
 1. **Compact normalized status** (`systemd`, `docker`, `ports`, `resources`):
@@ -23,9 +25,9 @@ Inspect live infrastructure, diagnose failures in one call, and query/diff/patch
    ```
 3. **Query a specific key/component in JSON, YAML, TOML, INI/systemd, or ENV**:
    ```bash
-   infra-diff query <file> --path spec.containers[0].image --json
+   infra-diff query <file> --path 'spec.containers[0].image' --json
    ```
-4. **Noise-free declarative dry-run diff** (strips `managedFields`, `uid`, `resourceVersion`, timestamps, nulls, comments):
+4. **Noise-free declarative dry-run diff** (filters generated Kubernetes metadata only during comparison):
    ```bash
    infra-diff diff --current cur.yaml --desired des.yaml --json
    ```
