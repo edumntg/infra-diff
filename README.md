@@ -43,13 +43,31 @@ Measured using [`bench/benchmark.sh`](./bench/benchmark.sh) on a live Kubernetes
 | Before: `diff -u` (raw K8s JSON) | 8 ms | 23,667 bytes | ~5,917 tokens | baseline |
 | After: `infra-diff diff --json` | **6 ms** | **270 bytes** | **~68 tokens** | **98.9% fewer tokens (87.0x)** |
 
+## Installation
+
+Requires Rust (`rustc` / `cargo` 1.75+).
+
+```bash
+git clone https://github.com/edumntg/infra-diff.git
+cd infra-diff
+
+# Option A: install directly into Cargo's bin directory (~/.cargo/bin)
+cargo install --path .
+
+# Option B: build release binary and copy into PATH
+cargo build --release
+install -m 755 target/release/infra-diff ~/.local/bin/infra-diff
+
+# Verify installation
+infra-diff --version
+```
+
 ## Usage
 
 ```bash
-cargo build --release
-
 # Compact normalized status
 infra-diff status --target systemd --unhealthy-only --json
+infra-diff status --target docker --unhealthy-only --json
 infra-diff status --target ports --json
 
 # Single-call service diagnosis
@@ -59,10 +77,58 @@ infra-diff diagnose --target systemd --name ssh.service --lines 20 --json
 infra-diff diff --current current.json --desired desired.json --json
 ```
 
-## Testing
+## Testing & Verification
 
 ```bash
+# Run integration tests (K8s noise stripping, INI/systemd diff, live host ports)
 cargo test
+
+# Quick live smoke test on this host
+infra-diff status --target ports --json
+infra-diff status --target systemd --unhealthy-only --json
+
+# Run reproducible benchmarks (K8s manifest drift + live Linux systemd/journalctl/ss)
 ./bench/benchmark.sh
 ./bench/benchmark_real.sh
+```
+
+## Integrating with AI Agents & Harnesses
+
+### 1. Skills-Compatible Agents (Antigravity, Claude Code, Codex CLI)
+
+Install [`SKILL.md`](./SKILL.md) into your agent's skills directory once `infra-diff` is on `PATH`:
+
+```bash
+# Antigravity
+mkdir -p ~/.gemini/antigravity/skills/infra-diff && cp SKILL.md ~/.gemini/antigravity/skills/infra-diff/
+
+# Claude Code
+mkdir -p ~/.claude/skills/infra-diff && cp SKILL.md ~/.claude/skills/infra-diff/
+
+# Codex CLI
+mkdir -p ~/.codex/skills/infra-diff && cp SKILL.md ~/.codex/skills/infra-diff/
+```
+
+### 2. Instruction-File Harnesses (`AGENTS.md`, `CLAUDE.md`, Cursor, Windsurf, Cline)
+
+```markdown
+- Use `infra-diff status --target <systemd|docker|ports> --unhealthy-only --json` instead of raw `systemctl`/`docker ps`/`ss`.
+- Use `infra-diff diagnose --target <systemd|docker> --name <name> --json` for single-call failure triage.
+- Run `infra-diff diff --current <file> --desired <file> --json` as a dry-run drift check before mutating configs.
+```
+
+### 3. Custom Ops Agent Harnesses
+
+```python
+import json, subprocess
+
+def check_drift(current: str, desired: str) -> tuple[bool, dict]:
+    res = subprocess.run(
+        ["infra-diff", "diff", "--current", current, "--desired", desired, "--json"],
+        capture_output=True, text=True,
+    )
+    # Exit code 0 = no drift, 2 = drift detected, 1 = error
+    if res.returncode not in (0, 2):
+        raise RuntimeError(res.stderr)
+    return (res.returncode == 2, json.loads(res.stdout))
 ```
